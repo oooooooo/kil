@@ -1,515 +1,315 @@
-// Package ui is kil's interactive process picker.
+// Package ui runs kil's picker on a tcell screen.
 package ui
 
 import (
-	"maps"
-	"time"
+	"fmt"
+	"os"
+	"os/signal"
+	"slices"
+	"syscall"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/gdamore/tcell/v2"
+	"github.com/rivo/uniseg"
 
 	"github.com/oooooooo/kil/internal/picker"
 )
 
-// An Outcome is how the picker ended.
-type Outcome int
+// Options are what the picker shows.
+type Options struct {
+	Items []picker.Item
+	// Query is the initial query.
+	Query string
+	// Exact makes plain terms match substrings, as fzf --exact.
+	Exact bool
+	// Signal names the signal Enter sends, for the header.
+	Signal string
+	// Reload lists the items again, for Ctrl-R.
+	Reload func() ([]picker.Item, error)
+}
 
+// Result is how the picker ended.
+type Result struct {
+	// Targets are the items Enter chose.
+	Targets []picker.Item
+	// Aborted is set when the user left with Esc or Ctrl-C.
+	Aborted bool
+	// Signal is set when a signal ended the picker.
+	Signal syscall.Signal
+}
+
+// The screen's first rows, before the list.
 const (
-	// Running means the picker has not ended yet.
-	Running Outcome = iota
-	// Accepted means Enter was pressed with something to signal.
-	Accepted
-	// NothingSelected means Enter was pressed with no row shown.
-	NothingSelected
-	// Aborted means Esc or Ctrl-C was pressed.
-	Aborted
-	// ListFailed means a Ctrl-R reload could not list processes.
-	ListFailed
-	// Stopped means the user confirmed leaving after Enter had signalled
-	// some selected rows; Left returns the selections not signalled.
-	Stopped
+	promptRow = iota
+	infoRow
+	headerRow
+	listRow
 )
 
-// A Model is the picker's state. Run drives it on a terminal.
-type Model struct {
-	picker    *picker.Picker
-	input     lineInput
-	label     string
-	reload    func() (Listing, error)
-	reloading bool
-	// note is what the info line says the rows leave out, from the last
-	// listing.
-	note string
-	// help is set while Alt-H's key list is drawn in place of the rows.
-	help    bool
-	width   int
-	height  int
-	offset  int
-	outcome Outcome
-	targets []picker.Item
-	err     error
-	send    func([]picker.Item)
-	// sent counts the rows a partial Enter has signalled so far.
-	sent int
-	// confirming is set while Esc asks whether to leave selections that
-	// have not been signalled.
-	confirming bool
-	left       []picker.Item
-	// Keys typed ahead reach kil before the user has seen the frames drawn
-	// between them, so a row that has just come on screen may not have been
-	// seen, and Enter waits rather than signal it. Each change that brings rows on screen
-	// starts a wait numbered settleGen. fresh maps each such row to the wait
-	// that ends its own, and redrawGen is the wait after the whole screen
-	// was drawn again, as when the help closed or kil resumed after Ctrl-Z.
-	fresh     map[string]int
-	redrawGen int
-	settleGen int
-	// enterHeld is set when Enter was ignored because of such a wait or a
-	// reload, which the info line then says until both have ended, as
-	// nothing else showed that Enter did nothing.
-	enterHeld bool
+// hscrollOff is how many columns after the last match stay on screen.
+const hscrollOff = 10
+
+var (
+	matchStyle  = tcell.StyleDefault.Foreground(tcell.ColorGreen).Bold(true)
+	cursorStyle = tcell.StyleDefault.Bold(true)
+	markStyle   = tcell.StyleDefault.Foreground(tcell.ColorFuchsia)
+	dimStyle    = tcell.StyleDefault.Dim(true)
+)
+
+type model struct {
+	picker  *picker.Picker
+	opts    Options
+	query   []rune
+	caret   int
+	top     int
+	message string
+	// pasting is set between a bracketed paste's start and end.
+	pasting bool
 }
 
-// settledMsg ends the wait numbered gen and every earlier one.
-type settledMsg struct{ gen int }
-
-type reloadMsg struct {
-	listing Listing
-	err     error
-}
-
-// A Listing is what a Ctrl-R reload lists: the rows, and a note for the info
-// line on what they leave out, such as processes kil cannot see, or "".
-type Listing struct {
-	Items []picker.Item
-	Note  string
-}
-
-// New returns a picker over items, filtered by initial. label names the
-// signal Enter sends, and reload lists the processes again for Ctrl-R.
-func New(items []picker.Item, initial, label string, reload func() (Listing, error)) Model {
-	input := newLineInput(initial)
-	p := picker.New(items)
-	p.SetQuery(input.String())
-	m := Model{
-		picker: p,
-		input:  input,
-		label:  label,
-		reload: reload,
-		width:  80,
-		height: 24,
+// Run shows the picker until the user presses Enter, Esc, or Ctrl-C, or
+// until SIGINT, SIGTERM, or SIGHUP arrives, and restores the terminal.
+func Run(screen tcell.Screen, opts Options) (Result, error) {
+	if err := screen.Init(); err != nil {
+		return Result{}, err
 	}
-	return m.unseen()
-}
+	defer screen.Fini()
+	screen.EnablePaste()
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	defer signal.Stop(signals)
+	events := make(chan tcell.Event)
+	quit := make(chan struct{})
+	defer close(quit)
+	go screen.ChannelEvents(events, quit)
 
-// unseen returns m with the rows it draws waiting for the first frame:
-// nothing is on the terminal until Run draws it, and Init starts the
-// wait. Each option that changes the rows calls it again.
-func (m Model) unseen() Model {
-	m.settleGen = 1
-	m.fresh = map[string]int{}
-	for id := range m.drawnIDs() {
-		m.fresh[id] = m.settleGen
-	}
-	return m
-}
-
-// WithExact returns m with plain terms matching exactly, as fzf --exact.
-func (m Model) WithExact(exact bool) Model {
-	m.picker.SetExact(exact)
-	return m.unseen()
-}
-
-// WithNote returns m with note on the info line until a reload replaces it.
-func (m Model) WithNote(note string) Model {
-	m.note = note
-	return m
-}
-
-// WithSender returns m with send signalling the selected rows on screen when
-// Enter is pressed while other selections are off screen. Without it, such an
-// Enter does nothing, so that no off-screen process is signalled.
-func (m Model) WithSender(send func([]picker.Item)) Model {
-	m.send = send
-	return m
-}
-
-// Left returns the selections not signalled once the outcome is Stopped, or
-// ListFailed after a partial Enter.
-func (m Model) Left() []picker.Item { return m.left }
-
-// Query returns the current query.
-func (m Model) Query() string { return m.input.String() }
-
-// Outcome returns how the picker ended.
-func (m Model) Outcome() Outcome { return m.outcome }
-
-// Targets returns the items to signal once the outcome is Accepted.
-func (m Model) Targets() []picker.Item { return m.targets }
-
-// Err returns the reload error once the outcome is ListFailed.
-func (m Model) Err() error { return m.err }
-
-// Init implements Model.
-func (m Model) Init() Cmd { return m.settleAfter(m.settleGen) }
-
-// settleAfter ends the wait numbered gen once the user has had time to see
-// what was drawn.
-func (m Model) settleAfter(gen int) Cmd {
-	return Tick(settleTime, func(time.Time) Msg { return settledMsg{gen} })
-}
-
-// Update implements Model.
-func (m Model) Update(msg Msg) (Model, Cmd) {
-	// Once the outcome is decided, nothing may change what kil signals,
-	// such as a Cmd's result arriving late.
-	if m.outcome != Running {
-		return m, nil
-	}
-	nm, cmd := m.track(msg)
-	// An ignored Enter is forgotten once nothing holds Enter, which is
-	// known only after the rows that came on screen started their waits.
-	nm.enterHeld = nm.enterHeld && (nm.reloading || nm.waiting())
-	return nm, cmd
-}
-
-// track handles msg and starts a wait for the selected rows it brings on
-// screen.
-func (m Model) track(msg Msg) (Model, Cmd) {
-	// The picker is shared with the next model, so what is on screen now
-	// is taken before it changes.
-	drawn := m.drawnIDs()
-	next, cmd := m.update(msg)
-	nm := next
-	body, cursorLine := nm.layout()
-	nm.offset = scrolled(nm.offset, cursorLine, nm.bodyHeight(), len(body))
-	if nm.outcome != Running {
-		return nm, cmd
-	}
-	_, resumed := msg.(ResumeMsg)
-	redrawn := resumed || m.help && !nm.help
-	var came []string
-	for id := range nm.drawnIDs() {
-		if !drawn[id] {
-			came = append(came, id)
-		}
-	}
-	if !redrawn && len(came) == 0 {
-		return nm, cmd
-	}
-	nm.settleGen++
-	// The map is copied, as earlier models share it.
-	fresh := maps.Clone(nm.fresh)
-	if fresh == nil {
-		fresh = map[string]int{}
-	}
-	for _, id := range came {
-		fresh[id] = nm.settleGen
-	}
-	nm.fresh = fresh
-	if redrawn {
-		nm.redrawGen = nm.settleGen
-	}
-	return nm, Batch(cmd, nm.settleAfter(nm.settleGen))
-}
-
-// drawnIDs returns the IDs of the rows drawn on screen. The help hides
-// every row.
-func (m Model) drawnIDs() map[string]bool {
-	drawn := map[string]bool{}
-	if m.help {
-		return drawn
-	}
-	rows := m.picker.Rows()
-	from, to := m.shownRows()
-	for _, r := range rows[from:to] {
-		drawn[r.Item.ID] = true
-	}
-	return drawn
-}
-
-// waiting reports whether Enter must wait because the whole screen has just
-// been drawn again or a selected row on screen has just come on screen. The cursor row alone
-// does not wait, so that typing a query and pressing Enter at once still
-// works, as in fzf.
-func (m Model) waiting() bool {
-	if m.redrawGen > 0 {
-		return true
-	}
-	shown, _ := m.selectedOnScreen()
-	for _, it := range shown {
-		if m.fresh[it.ID] > 0 {
-			return true
-		}
-	}
-	return false
-}
-
-func (m Model) update(msg Msg) (Model, Cmd) {
-	switch msg := msg.(type) {
-	case WindowSizeMsg:
-		// Some terminals, such as serial consoles, report 0 for an unknown
-		// dimension, which would leave no room for a row, so that dimension
-		// keeps its size from before.
-		if msg.Width > 0 {
-			m.width = msg.Width
-		}
-		if msg.Height > 0 {
-			m.height = msg.Height
-		}
-	case settledMsg:
-		// Waits end in the order they started, so this ends every
-		// earlier one as well.
-		if m.redrawGen <= msg.gen {
-			m.redrawGen = 0
-		}
-		m.fresh = maps.Clone(m.fresh)
-		maps.DeleteFunc(m.fresh, func(_ string, gen int) bool { return gen <= msg.gen })
-	case reloadMsg:
-		m.reloading = false
-		if msg.err != nil {
-			// A failed ps may have produced a partial list, so nothing is
-			// signalled from it. After a partial Enter, the selections not
-			// signalled are reported, as when the user stops.
-			m.outcome, m.err = ListFailed, msg.err
-			if m.sent > 0 && m.picker.SelectedCount() > 0 {
-				m.left = m.picker.Targets()
+	m := &model{picker: picker.New(opts.Items), opts: opts, query: []rune(opts.Query)}
+	m.caret = len(m.query)
+	m.picker.SetExact(opts.Exact)
+	m.picker.SetQuery(opts.Query)
+	for {
+		m.draw(screen)
+		select {
+		case s := <-signals:
+			return Result{Signal: s.(syscall.Signal)}, nil
+		case ev := <-events:
+			switch ev := ev.(type) {
+			case *tcell.EventResize:
+				screen.Sync()
+			case *tcell.EventPaste:
+				m.pasting = ev.Start()
+			case *tcell.EventKey:
+				if result, done := m.key(ev); done {
+					return result, nil
+				}
 			}
-			return m, Quit
 		}
-		m.picker.Reload(msg.listing.Items)
-		m.note = msg.listing.Note
-	case KeyPressMsg:
-		return m.handleKey(msg)
-	case PasteMsg:
-		// A paste only edits the query: it must not answer the question
-		// or close the help, which the user did not see it do.
-		if !m.confirming && !m.help {
-			m.edit(func(in *lineInput) { in.insert([]rune(msg.Content)) })
-		}
-	}
-	return m, nil
-}
-
-func (m Model) handleKey(k KeyPressMsg) (Model, Cmd) {
-	key := k.String()
-	// Ctrl-Z suspends kil as a shell job, in the help and the question too,
-	// as Ctrl-C aborts there.
-	if key == "ctrl+z" {
-		return m, Suspend
-	}
-	if m.confirming {
-		return m.confirm(key)
-	}
-	// The help hides the rows, so a key other than Ctrl-C only closes it:
-	// Enter must not signal a row the user cannot see, and Esc goes back to
-	// the list rather than leaving kil.
-	if m.help && key != "ctrl+c" {
-		m.help = false
-		return m, nil
-	}
-
-	switch key {
-	case "alt+a":
-		from, to := m.shownRows()
-		var shown []string
-		for _, r := range m.picker.Rows()[from:to] {
-			shown = append(shown, r.Item.ID)
-		}
-		added := m.picker.ToggleRange(from, to)
-		m.offset = m.windowAfterAltA(added, shown)
-	case "alt+h":
-		m.help = true
-	case "esc":
-		// After a partial Enter, leaving would leave chosen processes
-		// running, so Esc asks first.
-		if m.sent > 0 && m.picker.SelectedCount() > 0 {
-			m.confirming = true
-			return m, nil
-		}
-		m.outcome = Aborted
-		return m, Quit
-	case "ctrl+c":
-		m.outcome = Aborted
-		return m, Quit
-	case "enter":
-		if m.reloading || m.waiting() {
-			m.enterHeld = true
-			return m, nil
-		}
-		// Without room for rows, the cursor row is not on screen.
-		if m.bodyHeight() == 0 {
-			return m, nil
-		}
-		if shown, offscreen := m.selectedOnScreen(); offscreen {
-			return m.sendShown(shown)
-		}
-		m.targets = m.picker.Targets()
-		m.outcome = Accepted
-		if len(m.targets) == 0 {
-			m.outcome = NothingSelected
-		}
-		return m, Quit
-	// The list grows upward from the prompt, as in fzf's default layout, so
-	// moving up on screen goes to the next row and down to the previous.
-	case "up", "ctrl+p":
-		m.picker.Next()
-	case "down", "ctrl+n", "ctrl+j":
-		m.picker.Prev()
-	case "tab":
-		m.picker.Toggle(-1) // fzf's toggle+down
-	case "shift+tab":
-		m.picker.Toggle(1) // fzf's toggle+up
-	case "ctrl+x":
-		m.picker.SetExact(!m.picker.Exact())
-		m.offset = 0
-	case "ctrl+r":
-		if m.reloading {
-			return m, nil
-		}
-		m.reloading = true
-		reload := m.reload
-		return m, func() Msg {
-			listing, err := reload()
-			return reloadMsg{listing, err}
-		}
-	default:
-		if edit := lineEdit(k); edit != nil {
-			m.edit(edit)
-		}
-	}
-	return m, nil
-}
-
-// lineEdit returns how k edits the query with readline's keys, or nil if k
-// does not edit it.
-func lineEdit(k KeyPressMsg) func(*lineInput) {
-	switch k.String() {
-	case "ctrl+a", "home":
-		return (*lineInput).home
-	case "ctrl+e", "end":
-		return (*lineInput).end
-	case "left", "ctrl+b":
-		return (*lineInput).left
-	case "right", "ctrl+f":
-		return (*lineInput).right
-	case "alt+b":
-		return (*lineInput).wordLeft
-	case "alt+f":
-		return (*lineInput).wordRight
-	case "backspace", "ctrl+h":
-		return (*lineInput).backspace
-	case "delete":
-		return (*lineInput).deleteChar
-	case "ctrl+k":
-		return (*lineInput).killToEnd
-	case "ctrl+u":
-		return (*lineInput).killToStart
-	case "ctrl+w":
-		return (*lineInput).killWordBack
-	}
-	// Text typed with Ctrl or Alt is a key binding kil does not have, not
-	// text for the query.
-	if k.Text != "" && k.Mod&(ModCtrl|ModAlt) == 0 {
-		return func(in *lineInput) { in.insert([]rune(k.Text)) }
-	}
-	return nil
-}
-
-// edit applies f to the query. Moving the caret keeps the list as it is;
-// only a changed query filters again and moves the cursor back to the first
-// match.
-func (m *Model) edit(f func(*lineInput)) {
-	before := m.input.String()
-	f(&m.input)
-	if m.input.String() != before {
-		m.picker.SetQuery(m.input.String())
-		m.offset = 0
 	}
 }
 
-// selectedOnScreen returns the selected rows drawn on screen, and whether
-// other selected rows are off screen.
-func (m Model) selectedOnScreen() (shown []picker.Item, offscreen bool) {
-	from, to := m.shownRows()
-	for i, r := range m.picker.Rows() {
-		switch {
-		case !r.Selected:
-		case i >= from && i < to:
-			shown = append(shown, r.Item)
-		default:
-			offscreen = true
+// key handles a key, and reports whether it ends the picker.
+func (m *model) key(ev *tcell.EventKey) (Result, bool) {
+	p := m.picker
+	// Pasted text only goes into the query: a pasted newline must not act
+	// as Enter and signal processes.
+	if m.pasting && ev.Key() != tcell.KeyRune {
+		return Result{}, false
+	}
+	switch ev.Key() {
+	case tcell.KeyEnter:
+		return Result{Targets: p.Targets()}, true
+	case tcell.KeyEscape, tcell.KeyCtrlC:
+		return Result{Aborted: true}, true
+	case tcell.KeyTab:
+		p.Toggle(1)
+	case tcell.KeyBacktab:
+		p.Toggle(-1)
+	case tcell.KeyUp, tcell.KeyCtrlP:
+		p.Prev()
+	case tcell.KeyDown, tcell.KeyCtrlN:
+		p.Next()
+	case tcell.KeyCtrlR:
+		items, err := m.opts.Reload()
+		if err != nil {
+			m.message = "Ctrl-R failed: " + err.Error()
+		} else {
+			m.message = ""
+			p.Reload(items)
+		}
+	case tcell.KeyLeft, tcell.KeyCtrlB:
+		m.caret = max(m.caret-1, 0)
+	case tcell.KeyRight, tcell.KeyCtrlF:
+		m.caret = min(m.caret+1, len(m.query))
+	case tcell.KeyHome, tcell.KeyCtrlA:
+		m.caret = 0
+	case tcell.KeyEnd, tcell.KeyCtrlE:
+		m.caret = len(m.query)
+	case tcell.KeyBackspace:
+		if m.caret > 0 {
+			m.edit(m.caret-1, m.caret, "")
+		}
+	case tcell.KeyDelete, tcell.KeyCtrlD:
+		if m.caret < len(m.query) {
+			m.edit(m.caret, m.caret+1, "")
+		}
+	case tcell.KeyCtrlU:
+		m.edit(0, m.caret, "")
+	case tcell.KeyCtrlK:
+		m.edit(m.caret, len(m.query), "")
+	case tcell.KeyCtrlW:
+		start := m.caret
+		for start > 0 && unicode.IsSpace(m.query[start-1]) {
+			start--
+		}
+		for start > 0 && !unicode.IsSpace(m.query[start-1]) {
+			start--
+		}
+		m.edit(start, m.caret, "")
+	case tcell.KeyRune:
+		if ev.Modifiers()&tcell.ModAlt != 0 {
+			if ev.Rune() == 'a' {
+				p.ToggleAll()
+			}
+			break
+		}
+		m.edit(m.caret, m.caret, string(ev.Rune()))
+	}
+	return Result{}, false
+}
+
+// edit replaces the query's runes from start to end with text, leaves the
+// caret after it, and filters the rows again.
+func (m *model) edit(start, end int, text string) {
+	m.query = slices.Concat(m.query[:start], []rune(text), m.query[end:])
+	m.caret = start + len([]rune(text))
+	m.picker.SetQuery(string(m.query))
+}
+
+func (m *model) draw(s tcell.Screen) {
+	s.Clear()
+	w, h := s.Size()
+	p := m.picker
+
+	// The prompt shows the end of a query too long for it, up to the caret.
+	start := 0
+	for start < m.caret && width(string(m.query[start:m.caret])) > w-3 {
+		start++
+	}
+	x := put(s, 0, promptRow, w, "> ", tcell.StyleDefault, nil)
+	caretX := x + width(string(m.query[start:m.caret]))
+	put(s, x, promptRow, w, string(m.query[start:]), tcell.StyleDefault, nil)
+	s.ShowCursor(caretX, promptRow)
+
+	info := fmt.Sprintf("%d/%d (%d)", len(p.Rows()), p.Total(), p.SelectedCount())
+	if p.Exact() {
+		info += "  exact"
+	}
+	if m.message != "" {
+		info += "  " + m.message
+	}
+	put(s, 0, infoRow, w, info, dimStyle, nil)
+	put(s, 0, headerRow, w, "Tab: select  Alt-A: all  Enter: "+m.opts.Signal+"  Esc: quit", dimStyle, nil)
+
+	rows := p.Rows()
+	height := max(h-listRow, 1)
+	m.top = min(m.top, p.Cursor())
+	m.top = max(m.top, p.Cursor()-height+1, 0)
+	for i := m.top; i < len(rows) && i < m.top+height; i++ {
+		m.drawRow(s, listRow+i-m.top, w, rows[i], i == p.Cursor())
+	}
+	s.Show()
+}
+
+// drawRow draws a row as a cursor mark, a selection mark, and the line. When
+// the last match is past the right edge, the command line is shifted left,
+// after the PID and user columns, which stay.
+func (m *model) drawRow(s tcell.Screen, y, w int, row picker.Row, focused bool) {
+	style := tcell.StyleDefault
+	if focused {
+		style = cursorStyle
+		put(s, 0, y, w, ">", style, nil)
+	}
+	if row.Selected {
+		put(s, 1, y, w, "+", markStyle, nil)
+	}
+	line := row.Item.Text
+	matched := map[int]bool{}
+	last := -1
+	for _, i := range m.picker.Query().Positions(line) {
+		matched[i] = true
+		last = max(last, i)
+	}
+	frozen, args := line[:row.Item.Frozen], line[row.Item.Frozen:]
+	x := put(s, 2, y, w, frozen, style, matched)
+	first := utf8.RuneCountInString(frozen)
+	if last >= 0 && runeOffset(line, last+1) > row.Item.Frozen {
+		end := runeOffset(line, last+1)
+		// As fzf's --hscroll-off, up to 10 columns after the match stay on
+		// screen too.
+		after := min(width(line[end:]), hscrollOff)
+		if 2+width(line[:end])+after > w {
+			// Drop the command line's start until the match ends on screen.
+			x = put(s, x, y, w, "..", dimStyle, nil)
+			shown := line[row.Item.Frozen:end]
+			shownWidth := width(shown)
+			for shown != "" && x+shownWidth+after > w {
+				cluster, rest, cw, _ := uniseg.FirstGraphemeClusterInString(shown, -1)
+				shown = rest
+				shownWidth -= cw
+				args = args[len(cluster):]
+				first += utf8.RuneCountInString(cluster)
+			}
 		}
 	}
-	return shown, offscreen
+	putRunes(s, x, y, w, args, first, style, matched)
 }
 
-// sendShown signals the selected rows on screen and keeps kil open with the
-// rest of the selection brought on screen, so that Enter never signals a
-// process the user cannot see and the user sees what is left.
-func (m Model) sendShown(shown []picker.Item) (Model, Cmd) {
-	if m.send == nil {
-		return m, nil
-	}
-	if len(shown) > 0 {
-		m.send(shown)
-		m.sent += len(shown)
-	}
-	// The selections left are pinned at the bottom of the list, where
-	// Forget also moves the cursor, so that the window follows them even
-	// when none of them was on screen.
-	m.picker.Forget(shown)
-	m.offset = 0
-	return m, nil
+// put draws text from column x on row y, up to column w, and returns the
+// column after it. Runes whose indexes are in matched are highlighted.
+func put(s tcell.Screen, x, y, w int, text string, style tcell.Style, matched map[int]bool) int {
+	return putRunes(s, x, y, w, text, 0, style, matched)
 }
 
-// settleTime is how long Enter waits after selections come on screen: long
-// enough for the user to see them, short enough not to feel slow.
-const settleTime = 300 * time.Millisecond
-
-// confirm answers Esc's question about leaving selections not signalled:
-// Y or Enter leaves, and n or Esc goes back to the list. Ctrl-C still aborts.
-func (m Model) confirm(key string) (Model, Cmd) {
-	switch key {
-	case "ctrl+c":
-		m.outcome = Aborted
-		return m, Quit
-	case "enter", "y", "Y":
-		m.left = m.picker.Targets()
-		m.outcome = Stopped
-		return m, Quit
-	case "esc", "n", "N":
-		m.confirming = false
-	}
-	return m, nil
-}
-
-// windowAfterAltA returns the first body line to show after Alt-A selected
-// the rows with IDs added among those with IDs shown, which were on screen.
-// Every shown row is now selected and pinned, and the window starts at the
-// lowest of them, so that Alt-A again deselects them rather than select
-// rows that came on screen as the list moved. They all fit: the shown rows
-// selected before were the last pinned rows, and Alt-A pins the rows it
-// selected right after them. After Alt-A deselected the rows, the window is
-// asked to go back to the bottom, and moves only as far as the cursor row
-// stays on screen.
-func (m Model) windowAfterAltA(added, shown []string) int {
-	if len(added) == 0 {
-		return 0
-	}
-	return m.firstLineOf(shown)
-}
-
-// firstLineOf returns the lowest body line showing one of the items with the
-// given IDs, or 0 if none is shown.
-func (m Model) firstLineOf(ids []string) int {
-	want := map[string]bool{}
-	for _, id := range ids {
-		want[id] = true
-	}
-	body, _ := m.layout()
-	rows := m.picker.Rows()
-	for line, i := range body {
-		if i != separator && want[rows[i].Item.ID] {
-			return line
+// putRunes draws text as put does, where text's first rune has index first
+// in matched.
+func putRunes(s tcell.Screen, x, y, w int, text string, first int, style tcell.Style, matched map[int]bool) int {
+	i := first
+	state := -1
+	for text != "" {
+		var cluster string
+		var cw int
+		cluster, text, cw, state = uniseg.FirstGraphemeClusterInString(text, state)
+		st := style
+		for range []rune(cluster) {
+			if matched[i] {
+				st = matchStyle
+			}
+			i++
+		}
+		if x+cw > w {
+			break
+		}
+		if cw > 0 {
+			s.Put(x, y, cluster, st)
+			x += cw
 		}
 	}
-	return 0
+	return x
+}
+
+// width is the number of columns text takes, measured as tcell measures it.
+func width(text string) int {
+	return uniseg.StringWidth(text)
+}
+
+// runeOffset returns the byte offset of rune index n in s.
+func runeOffset(s string, n int) int {
+	for i := range s {
+		if n == 0 {
+			return i
+		}
+		n--
+	}
+	return len(s)
 }

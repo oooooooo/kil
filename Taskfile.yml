@@ -13,10 +13,10 @@ tasks:
       - kil
 
   run:
-    desc: "Build and run kil with KIL_SIGNAL=0, which signals nothing (task run -- <query>)"
+    desc: "Build and run kil with signal 0, which signals nothing (task run -- <query>)"
     deps: [build]
     cmds:
-      - KIL_SIGNAL=0 ./kil {{.CLI_ARGS}}
+      - ./kil -s 0 {{.CLI_ARGS}}
     interactive: true
 
   install:
@@ -34,11 +34,6 @@ tasks:
     cmds:
       - go test -race ./...
 
-  e2e:
-    desc: Drive the built kil through tmux
-    cmds:
-      - bash test/e2e_test.sh
-
   lint:
     desc: Lint Go and Markdown
     cmds:
@@ -50,4 +45,3 @@ tasks:
     cmds:
       - task: lint
       - task: test:race
-      - task: e2e

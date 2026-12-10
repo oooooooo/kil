@@ -1028,7 +1028,7 @@ func TestTheScreenIsColoredAsFzf(t *testing.T) {
 	k.screen.SetSize(400, 25)
 	k.typeText(" ")
 	k.waitScreenFunc("the cursor row's background at column 399", func(string) bool {
-		_, bg := k.colorsAt(k.row(order[1].pid), 399)
+		_, bg := k.colorsAt(" "+strconv.Itoa(order[1].pid)+" ", 399)
 		return bg == color(236)
 	})
 	k.key(tcell.KeyEscape)

@@ -51,25 +51,71 @@ const (
 // hscrollOff is how many columns after the last match stay on screen.
 const hscrollOff = 10
 
-// The colors are fzf's default 256-color theme (Dark256 in fzf's
-// src/tui/tui.go), so kil looks like the fzf-based version, plus colors for
-// the PID and USER columns.
-var (
-	cursorBg         = tcell.PaletteColor(236)
-	promptStyle      = fg(110)
-	infoStyle        = fg(144)
-	headerStyle      = fg(109)
-	matchStyle       = fg(108)
-	markStyle        = fg(168)
-	pidColor         = tcell.PaletteColor(179)
-	userColor        = tcell.PaletteColor(73)
-	cursorRowStyle   = fg(254).Background(cursorBg).Bold(true)
-	cursorMatchStyle = cursorRowStyle.Foreground(tcell.PaletteColor(151))
-	pointerStyle     = cursorRowStyle.Foreground(tcell.PaletteColor(161))
-)
+// A theme is the colors of the screen's parts.
+type theme struct {
+	prompt, info, header tcell.Color
+	// row is for the rows, and cursor for the row under the cursor.
+	row, cursor rowColors
+}
 
-func fg(color int) tcell.Style {
-	return tcell.StyleDefault.Foreground(tcell.PaletteColor(color))
+// rowColors are the colors of a row: base for its text, match for the
+// characters the query matched, and foreground colors for its parts.
+type rowColors struct {
+	base, match                tcell.Style
+	pointer, marker, pid, user tcell.Color
+}
+
+// themeFor picks the theme for a terminal with the given number of colors,
+// as fzf picks its default theme: fzf's Dark256 and Default16 (in fzf's
+// src/tui/tui.go), with colors for the PID and USER columns. With fewer
+// colors, the cursor row is reversed and its matches underlined, as in fzf's
+// NoColorTheme: fzf's 16-color cursor row, bright white on gray, would be
+// white on white with 8 colors, as tcell sends only the colors terminfo
+// lists.
+func themeFor(colors int) theme {
+	palette := tcell.PaletteColor
+	if colors > 256 {
+		// tcell sends a palette color in the nearest of the colors terminfo
+		// lists, which are 8 for TERM=xterm even when COLORTERM=truecolor;
+		// an RGB color is sent as it is.
+		palette = func(i int) tcell.Color { return tcell.PaletteColor(i).TrueColor() }
+	}
+	fg := func(c tcell.Color) tcell.Style { return tcell.StyleDefault.Foreground(c) }
+	reversed := tcell.StyleDefault.Reverse(true).Bold(true)
+	plain := tcell.ColorDefault
+	noColorCursor := rowColors{
+		base: reversed, match: reversed.Underline(true),
+		pointer: plain, marker: plain, pid: plain, user: plain,
+	}
+	switch {
+	case colors >= 256:
+		row := rowColors{
+			base: tcell.StyleDefault, match: fg(palette(108)),
+			pointer: palette(161), marker: palette(168), pid: palette(179), user: palette(73),
+		}
+		cursor := row
+		cursor.base = fg(palette(254)).Background(palette(236)).Bold(true)
+		cursor.match = cursor.base.Foreground(palette(151))
+		return theme{prompt: palette(110), info: palette(144), header: palette(109), row: row, cursor: cursor}
+	case colors >= 8:
+		row := rowColors{
+			base: tcell.StyleDefault, match: fg(tcell.ColorGreen),
+			pointer: tcell.ColorMaroon, marker: tcell.ColorPurple, pid: tcell.ColorOlive, user: tcell.ColorTeal,
+		}
+		cursor := noColorCursor
+		if colors >= 16 {
+			cursor = row
+			cursor.base = fg(tcell.ColorWhite).Background(tcell.ColorGray).Bold(true)
+			cursor.match = cursor.base.Foreground(tcell.ColorLime)
+		}
+		return theme{prompt: tcell.ColorNavy, info: tcell.ColorOlive, header: tcell.ColorTeal, row: row, cursor: cursor}
+	default:
+		return theme{
+			prompt: plain, info: plain, header: plain,
+			row:    rowColors{base: tcell.StyleDefault, match: tcell.StyleDefault, pointer: plain, marker: plain, pid: plain, user: plain},
+			cursor: noColorCursor,
+		}
+	}
 }
 
 type model struct {
@@ -79,6 +125,7 @@ type model struct {
 	caret   int
 	top     int
 	message string
+	theme   theme
 	// pasting is set between a bracketed paste's start and end.
 	pasting bool
 }
@@ -99,7 +146,7 @@ func Run(screen tcell.Screen, opts Options) (Result, error) {
 	defer close(quit)
 	go screen.ChannelEvents(events, quit)
 
-	m := &model{picker: picker.New(opts.Items), opts: opts, query: []rune(opts.Query)}
+	m := &model{picker: picker.New(opts.Items), opts: opts, query: []rune(opts.Query), theme: themeFor(screen.Colors())}
 	m.caret = len(m.query)
 	m.picker.SetExact(opts.Exact)
 	m.picker.SetQuery(opts.Query)
@@ -211,7 +258,7 @@ func (m *model) draw(s tcell.Screen) {
 	for start < m.caret && width(string(m.query[start:m.caret])) > w-3 {
 		start++
 	}
-	x := put(s, 0, promptRow, w, "> ", promptStyle)
+	x := put(s, 0, promptRow, w, "> ", tcell.StyleDefault.Foreground(m.theme.prompt))
 	caretX := x + width(string(m.query[start:m.caret]))
 	put(s, x, promptRow, w, string(m.query[start:]), tcell.StyleDefault)
 	s.ShowCursor(caretX, promptRow)
@@ -223,8 +270,8 @@ func (m *model) draw(s tcell.Screen) {
 	if m.message != "" {
 		info += "  " + m.message
 	}
-	put(s, 0, infoRow, w, info, infoStyle)
-	put(s, 0, headerRow, w, "Tab: select  Alt-A: all  Enter: "+m.opts.Signal+"  Esc: quit", headerStyle)
+	put(s, 0, infoRow, w, info, tcell.StyleDefault.Foreground(m.theme.info))
+	put(s, 0, headerRow, w, "Tab: select  Alt-A: all  Enter: "+m.opts.Signal+"  Esc: quit", tcell.StyleDefault.Foreground(m.theme.header))
 
 	rows := p.Rows()
 	height := max(h-listRow, 1)
@@ -240,17 +287,18 @@ func (m *model) draw(s tcell.Screen) {
 // the last match is past the right edge, the command line is shifted left,
 // after the PID and user columns, which stay.
 func (m *model) drawRow(s tcell.Screen, y, w int, row picker.Row, focused bool) {
-	style, match, mark := tcell.StyleDefault, matchStyle, markStyle
+	colors := m.theme.row
 	if focused {
-		style, match, mark = cursorRowStyle, cursorMatchStyle, markStyle.Background(cursorBg)
+		colors = m.theme.cursor
 		// As in fzf, the cursor row's background spans the whole row.
 		for x := range w {
-			s.Put(x, y, " ", style)
+			s.Put(x, y, " ", colors.base)
 		}
-		put(s, 0, y, w, ">", pointerStyle)
+		put(s, 0, y, w, ">", colors.base.Foreground(colors.pointer))
 	}
+	style, match := colors.base, colors.match
 	if row.Selected {
-		put(s, 1, y, w, "+", mark)
+		put(s, 1, y, w, "+", style.Foreground(colors.marker))
 	}
 	line := row.Item.Text
 	matched := map[int]bool{}
@@ -265,8 +313,8 @@ func (m *model) drawRow(s tcell.Screen, y, w int, row picker.Row, focused bool) 
 	// and runes.
 	pid := strings.TrimLeft(frozen, " ")
 	pidEnd := len(frozen) - len(pid) + strings.IndexByte(pid, ' ')
-	x := putRunes(s, 2, y, w, frozen[:pidEnd], 0, style.Foreground(pidColor), match, matched)
-	x = putRunes(s, x, y, w, frozen[pidEnd:], pidEnd, style.Foreground(userColor), match, matched)
+	x := putRunes(s, 2, y, w, frozen[:pidEnd], 0, style.Foreground(colors.pid), match, matched)
+	x = putRunes(s, x, y, w, frozen[pidEnd:], pidEnd, style.Foreground(colors.user), match, matched)
 	first := utf8.RuneCountInString(frozen)
 	if last >= 0 && runeOffset(line, last+1) > row.Item.Frozen {
 		end := runeOffset(line, last+1)

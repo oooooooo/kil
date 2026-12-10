@@ -33,6 +33,7 @@ kil -s 0 node          # signal 0 sends nothing: a dry run
 kil :3000              # only the processes listening on TCP port 3000
 kil -- -zsh            # use -- when the query starts with "-"
 kil --help             # show usage
+kil -v                 # show the version (also --version)
 ```
 
 ### Query syntax

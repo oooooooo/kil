@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
@@ -38,6 +39,7 @@ Options:
   -e, --exact       match plain terms exactly, as fzf --exact
   -s, --signal SIG  signal to send, as 15 or TERM (default: KILL)
   -h, --help        show this help
+  -v, --version     show the version
   --                treat the remaining arguments as the query
 
 Exit status: 0 every chosen process was signalled; 1 nothing was chosen,
@@ -56,7 +58,10 @@ type options struct {
 	query  string
 }
 
-var errHelp = errors.New("help")
+var (
+	errHelp    = errors.New("help")
+	errVersion = errors.New("version")
+)
 
 func parseArgs(args []string) (options, error) {
 	opts := options{signal: syscall.SIGKILL}
@@ -70,6 +75,8 @@ func parseArgs(args []string) (options, error) {
 			return opts, nil
 		case arg == "-h" || arg == "--help":
 			return opts, errHelp
+		case arg == "-v" || arg == "--version":
+			return opts, errVersion
 		case arg == "-e" || arg == "--exact":
 			opts.exact = true
 		case arg == "-s" || name == "--signal":
@@ -106,6 +113,10 @@ func run(args []string, newScreen func() (tcell.Screen, error), stdout, stderr i
 	opts, err := parseArgs(args)
 	if errors.Is(err, errHelp) {
 		_, _ = io.WriteString(stdout, usage)
+		return 0
+	}
+	if errors.Is(err, errVersion) {
+		_, _ = fmt.Fprintf(stdout, "kil %s\n", version())
 		return 0
 	}
 	if err != nil {
@@ -204,4 +215,15 @@ func send(targets []picker.Item, listed map[string]proc.Process, s syscall.Signa
 		_, _ = fmt.Fprintf(stdout, "sent %s: %s\n", sig.Name(s), t.Text)
 	}
 	return code
+}
+
+// version returns the version Go records in a build: a module version for
+// go install of a tagged version, and otherwise a pseudo-version with the
+// commit, marked "+dirty" for a tree with changes. A build without the
+// module's version or its VCS information records "(devel)".
+func version() string {
+	if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" {
+		return info.Main.Version
+	}
+	return "(devel)"
 }

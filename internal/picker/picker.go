@@ -21,8 +21,8 @@ type Item struct {
 	// a selection does not carry over to a new process that reused the PID.
 	ID   string
 	Text string
-	// Frozen is the number of leading runes of Text that stay on screen
-	// when a long line is scrolled: the PID, PPID, USER, and COMM columns.
+	// Frozen is the number of leading bytes of Text that stay on screen
+	// when a long line is scrolled: the PID and USER columns.
 	Frozen int
 }
 
@@ -30,8 +30,8 @@ type Item struct {
 type Row struct {
 	Item     Item
 	Selected bool
-	// Pinned is set for rows shown only because they are selected, above the
-	// rows that match the query.
+	// Pinned is set for every selected row: selected rows are shown above
+	// the rows that match the query, whether or not they match it.
 	Pinned bool
 }
 
@@ -167,32 +167,23 @@ func (p *Picker) Toggle(step int) {
 	p.focus(next)
 }
 
-// ToggleRange deselects the rows from index from up to to if all of them are
-// selected, and otherwise selects the rest of them, in the order shown so
-// that the rows do not move. The UI passes the rows drawn on screen, so that
-// Enter never signals a process the user cannot see. It returns the IDs it
-// selected, so that the UI can keep them on screen.
-func (p *Picker) ToggleRange(from, to int) []string {
-	rows := p.rows[max(from, 0):min(max(to, from, 0), len(p.rows))]
+// ToggleAll deselects every row if all of them are selected, and otherwise
+// selects the rest of them.
+func (p *Picker) ToggleAll() {
 	allSelected := true
-	for _, r := range rows {
-		if !r.Selected {
-			allSelected = false
-			break
-		}
+	for _, r := range p.rows {
+		allSelected = allSelected && r.Selected
 	}
-	var added []string
-	for _, r := range rows {
-		switch {
-		case allSelected:
+	// Selecting in the order shown keeps the rows where they are, as pinned
+	// rows are ordered by when they were selected.
+	for _, r := range p.rows {
+		if allSelected {
 			delete(p.selected, r.Item.ID)
-		case !r.Selected:
+		} else if !r.Selected {
 			p.selectItem(r.Item.ID)
-			added = append(added, r.Item.ID)
 		}
 	}
 	p.refreshKeepingFocus()
-	return added
 }
 
 func (p *Picker) selectItem(id string) {

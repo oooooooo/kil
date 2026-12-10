@@ -1034,3 +1034,38 @@ func TestTheScreenIsColoredAsFzf(t *testing.T) {
 	k.key(tcell.KeyEscape)
 	k.code()
 }
+
+// -v and --version print the version Go recorded in the kil that go build
+// or go install made, the one `go version -m` shows.
+func TestVersionIsTheOneGoRecorded(t *testing.T) {
+	bin := filepath.Join(t.TempDir(), "kil")
+	if out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
+		t.Fatalf("go build: %v\n%s", err, out)
+	}
+	out, err := exec.Command("go", "version", "-m", bin).Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The line "mod <module path> <version> ..." gives kil's version.
+	var want string
+	for line := range strings.Lines(string(out)) {
+		if fields := strings.Fields(line); len(fields) >= 3 && fields[0] == "mod" {
+			want = fields[2]
+		}
+	}
+	if want == "" {
+		t.Fatalf("go version -m shows no module version:\n%s", out)
+	}
+	for _, flag := range []string{"-v", "--version"} {
+		var stdout, stderr bytes.Buffer
+		cmd := exec.Command(bin, flag)
+		cmd.Stdout, cmd.Stderr = &stdout, &stderr
+		err := cmd.Run()
+		if err != nil || stdout.String() != "kil "+want+"\n" || stderr.Len() > 0 {
+			t.Errorf("kil %s: %v, stdout %q, stderr %q; want stdout %q", flag, err, stdout.String(), stderr.String(), "kil "+want+"\n")
+		}
+	}
+	if !strings.Contains(usage, "-v, --version") {
+		t.Error("the usage does not mention -v, --version")
+	}
+}

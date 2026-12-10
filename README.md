@@ -64,7 +64,7 @@ leading `'` makes a term fuzzy instead.
 | type | Filter the process list |
 | `Up` / `Down` | Move the cursor (also `Ctrl-P` / `Ctrl-N`) |
 | `Tab` / `Shift-Tab` | Select or deselect the row under the cursor and move down / up |
-| `Alt-A` | Select every row that matches the query, including rows scrolled off screen; when all are selected, deselect them |
+| `Alt-A` | Select every row that matches the query, including rows scrolled off screen; when all rows in the list are selected, deselect them all, including selected rows that no longer match the query |
 | `Enter` | Signal the selected rows, or the row under the cursor if none are selected |
 | `Ctrl-R` | Read the process list again, keeping the query and the selections |
 | `Esc` / `Ctrl-C` | Quit without signalling |

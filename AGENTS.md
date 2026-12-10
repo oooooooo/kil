@@ -27,8 +27,9 @@ Using fzf is fine, and so is writing it from scratch in Go.
 - Killing everything shown is done with `Alt-A` followed by `Enter`, not
   with `Enter` alone. `Alt-A` selects every row that matches the query,
   including rows scrolled off screen, as fzf's `select-all` does under
-  `--multi` with no limit; pressed again when all are selected, it deselects
-  them. `Enter` only signals the selected rows, or the cursor
+  `--multi` with no limit. Pressed when every row in the list is selected,
+  it deselects them all, including pinned rows that no longer match the
+  query. `Enter` only signals the selected rows, or the cursor
   row when nothing is selected, so that pressing `Enter` mid-filter cannot
   kill a large, unintended set of processes.
 - Selected processes are pinned to the top of the list and stay on screen

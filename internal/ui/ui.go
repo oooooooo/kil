@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/signal"
 	"slices"
+	"strings"
 	"syscall"
 	"unicode"
 	"unicode/utf8"
@@ -50,12 +51,26 @@ const (
 // hscrollOff is how many columns after the last match stay on screen.
 const hscrollOff = 10
 
+// The colors are fzf's default 256-color theme (Dark256 in fzf's
+// src/tui/tui.go), so kil looks like the fzf-based version, plus colors for
+// the PID and USER columns.
 var (
-	matchStyle  = tcell.StyleDefault.Foreground(tcell.ColorGreen).Bold(true)
-	cursorStyle = tcell.StyleDefault.Bold(true)
-	markStyle   = tcell.StyleDefault.Foreground(tcell.ColorFuchsia)
-	dimStyle    = tcell.StyleDefault.Dim(true)
+	cursorBg         = tcell.PaletteColor(236)
+	promptStyle      = fg(110)
+	infoStyle        = fg(144)
+	headerStyle      = fg(109)
+	matchStyle       = fg(108)
+	markStyle        = fg(168)
+	pidColor         = tcell.PaletteColor(179)
+	userColor        = tcell.PaletteColor(73)
+	cursorRowStyle   = fg(254).Background(cursorBg).Bold(true)
+	cursorMatchStyle = cursorRowStyle.Foreground(tcell.PaletteColor(151))
+	pointerStyle     = cursorRowStyle.Foreground(tcell.PaletteColor(161))
 )
+
+func fg(color int) tcell.Style {
+	return tcell.StyleDefault.Foreground(tcell.PaletteColor(color))
+}
 
 type model struct {
 	picker  *picker.Picker
@@ -196,9 +211,9 @@ func (m *model) draw(s tcell.Screen) {
 	for start < m.caret && width(string(m.query[start:m.caret])) > w-3 {
 		start++
 	}
-	x := put(s, 0, promptRow, w, "> ", tcell.StyleDefault, nil)
+	x := put(s, 0, promptRow, w, "> ", promptStyle)
 	caretX := x + width(string(m.query[start:m.caret]))
-	put(s, x, promptRow, w, string(m.query[start:]), tcell.StyleDefault, nil)
+	put(s, x, promptRow, w, string(m.query[start:]), tcell.StyleDefault)
 	s.ShowCursor(caretX, promptRow)
 
 	info := fmt.Sprintf("%d/%d (%d)", len(p.Rows()), p.Total(), p.SelectedCount())
@@ -208,8 +223,8 @@ func (m *model) draw(s tcell.Screen) {
 	if m.message != "" {
 		info += "  " + m.message
 	}
-	put(s, 0, infoRow, w, info, dimStyle, nil)
-	put(s, 0, headerRow, w, "Tab: select  Alt-A: all  Enter: "+m.opts.Signal+"  Esc: quit", dimStyle, nil)
+	put(s, 0, infoRow, w, info, infoStyle)
+	put(s, 0, headerRow, w, "Tab: select  Alt-A: all  Enter: "+m.opts.Signal+"  Esc: quit", headerStyle)
 
 	rows := p.Rows()
 	height := max(h-listRow, 1)
@@ -225,13 +240,17 @@ func (m *model) draw(s tcell.Screen) {
 // the last match is past the right edge, the command line is shifted left,
 // after the PID and user columns, which stay.
 func (m *model) drawRow(s tcell.Screen, y, w int, row picker.Row, focused bool) {
-	style := tcell.StyleDefault
+	style, match, mark := tcell.StyleDefault, matchStyle, markStyle
 	if focused {
-		style = cursorStyle
-		put(s, 0, y, w, ">", style, nil)
+		style, match, mark = cursorRowStyle, cursorMatchStyle, markStyle.Background(cursorBg)
+		// As in fzf, the cursor row's background spans the whole row.
+		for x := range w {
+			s.Put(x, y, " ", style)
+		}
+		put(s, 0, y, w, ">", pointerStyle)
 	}
 	if row.Selected {
-		put(s, 1, y, w, "+", markStyle, nil)
+		put(s, 1, y, w, "+", mark)
 	}
 	line := row.Item.Text
 	matched := map[int]bool{}
@@ -241,7 +260,13 @@ func (m *model) drawRow(s tcell.Screen, y, w int, row picker.Row, focused bool) 
 		last = max(last, i)
 	}
 	frozen, args := line[:row.Item.Frozen], line[row.Item.Frozen:]
-	x := put(s, 2, y, w, frozen, style, matched)
+	// The frozen part is the PID, right-aligned, a space, and the user, as
+	// proc.Parse lays it out. The PID is ASCII, so pidEnd counts both bytes
+	// and runes.
+	pid := strings.TrimLeft(frozen, " ")
+	pidEnd := len(frozen) - len(pid) + strings.IndexByte(pid, ' ')
+	x := putRunes(s, 2, y, w, frozen[:pidEnd], 0, style.Foreground(pidColor), match, matched)
+	x = putRunes(s, x, y, w, frozen[pidEnd:], pidEnd, style.Foreground(userColor), match, matched)
 	first := utf8.RuneCountInString(frozen)
 	if last >= 0 && runeOffset(line, last+1) > row.Item.Frozen {
 		end := runeOffset(line, last+1)
@@ -250,7 +275,7 @@ func (m *model) drawRow(s tcell.Screen, y, w int, row picker.Row, focused bool) 
 		after := min(width(line[end:]), hscrollOff)
 		if 2+width(line[:end])+after > w {
 			// Drop the command line's start until the match ends on screen.
-			x = put(s, x, y, w, "..", dimStyle, nil)
+			x = put(s, x, y, w, "..", style.Dim(true))
 			shown := line[row.Item.Frozen:end]
 			shownWidth := width(shown)
 			for shown != "" && x+shownWidth+after > w {
@@ -262,18 +287,18 @@ func (m *model) drawRow(s tcell.Screen, y, w int, row picker.Row, focused bool) 
 			}
 		}
 	}
-	putRunes(s, x, y, w, args, first, style, matched)
+	putRunes(s, x, y, w, args, first, style, match, matched)
 }
 
 // put draws text from column x on row y, up to column w, and returns the
-// column after it. Runes whose indexes are in matched are highlighted.
-func put(s tcell.Screen, x, y, w int, text string, style tcell.Style, matched map[int]bool) int {
-	return putRunes(s, x, y, w, text, 0, style, matched)
+// column after it.
+func put(s tcell.Screen, x, y, w int, text string, style tcell.Style) int {
+	return putRunes(s, x, y, w, text, 0, style, style, nil)
 }
 
-// putRunes draws text as put does, where text's first rune has index first
-// in matched.
-func putRunes(s tcell.Screen, x, y, w int, text string, first int, style tcell.Style, matched map[int]bool) int {
+// putRunes draws text as put does, and draws in match the runes whose
+// indexes are in matched, where text's first rune has index first.
+func putRunes(s tcell.Screen, x, y, w int, text string, first int, style, match tcell.Style, matched map[int]bool) int {
 	i := first
 	state := -1
 	for text != "" {
@@ -283,7 +308,7 @@ func putRunes(s tcell.Screen, x, y, w int, text string, first int, style tcell.S
 		st := style
 		for range []rune(cluster) {
 			if matched[i] {
-				st = matchStyle
+				st = match
 			}
 			i++
 		}

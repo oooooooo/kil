@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -69,6 +70,13 @@ type ptyKil struct {
 // matches only the test's own processes.
 func startPTYKil(t *testing.T, args ...string) *ptyKil {
 	t.Helper()
+	return startPTYKilEnv(t, []string{"TERM=xterm-256color"}, args...)
+}
+
+// startPTYKilEnv starts kil as startPTYKil does, with env added to its
+// environment.
+func startPTYKilEnv(t *testing.T, env []string, args ...string) *ptyKil {
+	t.Helper()
 	args = append([]string{"-e"}, args...)
 	master, slave := openPTY(t)
 	if err := unix.IoctlSetWinsize(int(master.Fd()), unix.TIOCSWINSZ, &unix.Winsize{Row: 24, Col: 100}); err != nil {
@@ -79,7 +87,8 @@ func startPTYKil(t *testing.T, args ...string) *ptyKil {
 		t.Fatal(err)
 	}
 	cmd := exec.Command(os.Args[0])
-	cmd.Env = append(os.Environ(), "KIL_TEST_AS_KIL=1", "KIL_TEST_ARGS="+strings.Join(args, "\n"), "TERM=xterm-256color")
+	cmd.Env = append(os.Environ(), "KIL_TEST_AS_KIL=1", "KIL_TEST_ARGS="+strings.Join(args, "\n"))
+	cmd.Env = append(cmd.Env, env...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = slave, slave, slave
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true, Ctty: 0}
 	if err := cmd.Start(); err != nil {
@@ -318,4 +327,161 @@ func TestOnATerminalAPastedNewlineDoesNotSignal(t *testing.T) {
 		t.Errorf("exit status %d, want 130", code)
 	}
 	target.alive(t)
+}
+
+// attrsOf returns the colors and attributes in effect where each drawing of
+// text starts in out, the output of kil to its terminal: the foreground, the
+// background, and each attribute, as SGR parameters joined with "|".
+func attrsOf(out, text string) []string {
+	var plain strings.Builder
+	var attrs []string
+	fg, bg, flags := "", "", map[string]bool{}
+	current := func() string {
+		var on []string
+		for _, f := range []string{"1", "2", "4", "7"} {
+			if flags[f] {
+				on = append(on, f)
+			}
+		}
+		return strings.Join(append([]string{fg, bg}, on...), "|")
+	}
+	for i := 0; i < len(out); i++ {
+		if out[i] != 0x1b {
+			plain.WriteByte(out[i])
+			attrs = append(attrs, current())
+			continue
+		}
+		if i+1 >= len(out) || out[i+1] != '[' {
+			i += 2 // a two-byte escape, or a charset choice such as ESC ( B
+			continue
+		}
+		end := i + 2
+		for end < len(out) && (out[end] < 0x40 || out[end] > 0x7e) {
+			end++
+		}
+		if end < len(out) && out[end] == 'm' {
+			params := strings.Split(out[i+2:end], ";")
+			for j := 0; j < len(params); j++ {
+				switch p := params[j]; {
+				case p == "" || p == "0":
+					fg, bg, flags = "", "", map[string]bool{}
+				case p == "38" || p == "48":
+					n := 3 // 38;5;N
+					if j+1 < len(params) && params[j+1] == "2" {
+						n = 5 // 38;2;R;G;B
+					}
+					value := strings.Join(params[j:min(j+n, len(params))], ";")
+					if p == "38" {
+						fg = value
+					} else {
+						bg = value
+					}
+					j += n - 1
+				case p == "39":
+					fg = ""
+				case p == "49":
+					bg = ""
+				case p == "22":
+					flags["1"], flags["2"] = false, false
+				case p == "24" || p == "27":
+					flags[p[1:]] = false
+				case len(p) == 2 && (p[0] == '3' || p[0] == '9'):
+					fg = p
+				case len(p) == 2 && p[0] == '4' || len(p) == 3 && p[:2] == "10":
+					bg = p
+				default:
+					flags[p] = true
+				}
+			}
+		}
+		i = end
+	}
+	var found []string
+	s := plain.String()
+	for i := strings.Index(s, text); i >= 0; {
+		found = append(found, attrs[i])
+		next := strings.Index(s[i+1:], text)
+		if next < 0 {
+			break
+		}
+		i += 1 + next
+	}
+	return found
+}
+
+// drawnWith reports whether text was drawn at least once with every one of
+// want in effect, each a color or an attribute as attrsOf gives it.
+func drawnWith(out, text string, want ...string) bool {
+	return slices.ContainsFunc(attrsOf(out, text), func(attrs string) bool {
+		in := strings.Split(attrs, "|")
+		for _, w := range want {
+			if !slices.Contains(in, w) {
+				return false
+			}
+		}
+		return true
+	})
+}
+
+// colorScreen runs kil with env on two processes tagged alike, and returns
+// the tag, the PID on the cursor row, and what kil wrote.
+func colorScreen(t *testing.T, env ...string) (tag string, cursorPID int, out string) {
+	t.Helper()
+	tag = newTag()
+	a := startSleeper(t, tag)
+	b := startSleeper(t, tag)
+	k := startPTYKilEnv(t, env, tag)
+	k.waitOutput(strconv.Itoa(a.pid))
+	k.waitOutput(strconv.Itoa(b.pid))
+	time.Sleep(200 * time.Millisecond)
+	out = k.output()
+	if _, err := k.master.WriteString("\x1b"); err != nil {
+		t.Fatal(err)
+	}
+	k.exitStatus()
+	cursorPID = a.pid
+	if strings.Index(out, strconv.Itoa(b.pid)) < strings.Index(out, strconv.Itoa(a.pid)) {
+		cursorPID = b.pid
+	}
+	return tag, cursorPID, out
+}
+
+// On a terminal with 8 colors, matches and the screen's parts use the basic
+// colors, as fzf's 16-color theme does, rather than all coming out alike.
+func TestOnAnEightColorTerminalMatchesAreGreen(t *testing.T) {
+	tag, cursorPID, out := colorScreen(t, "TERM=xterm", "COLORTERM=", "NO_COLOR=")
+	if !drawnWith(out, tag, "32") {
+		t.Errorf("no match was drawn green (32); attributes at the tag: %q", attrsOf(out, tag))
+	}
+	// fzf's cursor row is bright white on gray, which 8 colors turn into
+	// white on white, so the cursor row is reversed instead.
+	pid := strconv.Itoa(cursorPID)
+	if !drawnWith(out, pid, "7") || drawnWith(out, pid, "47") {
+		t.Errorf("the cursor row's PID was not reversed (7) with no background; attributes at it: %q", attrsOf(out, pid))
+	}
+	if !drawnWith(out, "> ", "34") {
+		t.Errorf("the prompt was not drawn blue (34); attributes at it: %q", attrsOf(out, "> "))
+	}
+}
+
+// On a terminal that takes 24-bit colors, the 256-color theme is sent as
+// RGB, so terminfo with fewer colors does not turn it into one color.
+func TestOnATrueColorTerminalTheThemeIsSentAsRGB(t *testing.T) {
+	tag, _, out := colorScreen(t, "TERM=xterm", "COLORTERM=truecolor", "NO_COLOR=")
+	// Color 108 is #87AF87.
+	if !drawnWith(out, tag, "38;2;135;175;135") {
+		t.Errorf("no match was drawn #87AF87; attributes at the tag: %q", attrsOf(out, tag))
+	}
+}
+
+// With NO_COLOR, the cursor row is reversed and its match also underlined,
+// as in fzf, since colors cannot show them.
+func TestWithNoColorTheCursorRowIsReversed(t *testing.T) {
+	tag, cursorPID, out := colorScreen(t, "TERM=xterm-256color", "NO_COLOR=1")
+	if !drawnWith(out, strconv.Itoa(cursorPID), "7") {
+		t.Errorf("the cursor row's PID was not reversed (7); attributes at it: %q", attrsOf(out, strconv.Itoa(cursorPID)))
+	}
+	if !drawnWith(out, tag, "4", "7") {
+		t.Errorf("the cursor row's match was not reversed and underlined (4, 7); attributes at the tag: %q", attrsOf(out, tag))
+	}
 }

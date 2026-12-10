@@ -960,3 +960,77 @@ func TestALongCommandLineIsDrawnQuickly(t *testing.T) {
 	k.key(tcell.KeyEscape)
 	k.code()
 }
+
+// fg and bg are the colors of the cell at column x on the line of the screen
+// that contains text.
+func (s *session) colorsAt(text string, x int) (fg, bg tcell.Color) {
+	s.t.Helper()
+	s.screenMu.Lock()
+	defer s.screenMu.Unlock()
+	cells, w, h := s.screen.GetContents()
+	for y := range h {
+		var line strings.Builder
+		for _, c := range cells[y*w : (y+1)*w] {
+			line.WriteString(string(c.Runes))
+		}
+		if strings.Contains(line.String(), text) {
+			fg, bg, _ = cells[y*w+x].Style.Decompose()
+			return fg, bg
+		}
+	}
+	s.t.Fatalf("no line contains %q", text)
+	return
+}
+
+// The screen uses fzf's default 256-color theme, as the fzf-based kil did,
+// and colors the PID and USER columns.
+func TestTheScreenIsColoredAsFzf(t *testing.T) {
+	tag := newTag()
+	a := startSleeper(t, tag)
+	b := startSleeper(t, tag)
+	k := startKil(t, tag)
+	k.waitRow(a.pid, true)
+	k.waitRow(b.pid, true)
+	k.key(tcell.KeyTab)
+	k.waitScreen("(1)")
+	// Tab selected the first row and moved the cursor to the second.
+	order := k.inRowOrder(a, b)
+	selected, focused := k.row(order[0].pid), k.row(order[1].pid)
+	user := strings.Fields(strings.TrimLeft(selected, ">+ "))[1]
+	pidX := strings.Index(selected, strconv.Itoa(order[0].pid))
+	userX := strings.Index(selected, user)
+	tagX := strings.Index(selected, tag)
+	focusedTagX := strings.Index(focused, tag)
+	color := tcell.PaletteColor
+	for _, c := range []struct {
+		name   string
+		line   string
+		x      int
+		fg, bg tcell.Color
+	}{
+		{"prompt", "> " + tag, 0, color(110), tcell.ColorDefault},
+		{"info", "2/", 0, color(144), tcell.ColorDefault},
+		{"header", "Tab: select", 0, color(109), tcell.ColorDefault},
+		{"selection mark", selected, 1, color(168), tcell.ColorDefault},
+		{"PID", selected, pidX, color(179), tcell.ColorDefault},
+		{"USER", selected, userX, color(73), tcell.ColorDefault},
+		{"match", selected, tagX, color(108), tcell.ColorDefault},
+		{"cursor mark", focused, 0, color(161), color(236)},
+		{"match under the cursor", focused, focusedTagX, color(151), color(236)},
+	} {
+		fg, bg := k.colorsAt(c.line, c.x)
+		if fg != c.fg || bg != c.bg {
+			t.Errorf("%s: colors %v on %v, want %v on %v", c.name, fg, bg, c.fg, c.bg)
+		}
+	}
+	// As in fzf, the cursor row's background reaches the last column, past
+	// the end of the command line.
+	k.screen.SetSize(400, 25)
+	k.typeText(" ")
+	k.waitScreenFunc("the cursor row's background at column 399", func(string) bool {
+		_, bg := k.colorsAt(" "+strconv.Itoa(order[1].pid)+" ", 399)
+		return bg == color(236)
+	})
+	k.key(tcell.KeyEscape)
+	k.code()
+}

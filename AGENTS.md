@@ -24,9 +24,11 @@ Using fzf is fine, and so is writing it from scratch in Go.
 
 ## Decisions
 
-- Killing everything shown is done with `Alt-A` (select all shown; pressed
-  again when all are selected, it deselects them) followed by `Enter`, not
-  with `Enter` alone. `Enter` only signals the selected rows, or the cursor
+- Killing everything shown is done with `Alt-A` followed by `Enter`, not
+  with `Enter` alone. `Alt-A` selects every row that matches the query,
+  including rows scrolled off screen, as fzf's `select-all` does under
+  `--multi` with no limit; pressed again when all are selected, it deselects
+  them. `Enter` only signals the selected rows, or the cursor
   row when nothing is selected, so that pressing `Enter` mid-filter cannot
   kill a large, unintended set of processes.
 - Selected processes are pinned to the top of the list and stay on screen
@@ -59,10 +61,11 @@ Using fzf is fine, and so is writing it from scratch in Go.
   separators, and invalid UTF-8 in a ps line are shown as `?`. ps on macOS
   prints command lines as they are, so a process could otherwise send escape
   sequences to the terminal or make its line read as another one.
-- `kil :PORT` runs `lsof -t -sTCP:LISTEN -iTCP:PORT` and lists the holders in
-  the picker rather than killing them at once, as fkill does, so the user
-  sees what is killed. lsof ships with macOS and Ubuntu; it is missing from
-  minimal container images, where `kil :PORT` reports that lsof failed.
+- `kil :PORT` runs `lsof -n -P -t -sTCP:LISTEN -iTCP:PORT` and lists the
+  holders in the picker rather than killing them at once, as fkill does, so
+  the user sees what is killed. lsof ships with macOS and Ubuntu; it is
+  missing from minimal container images, where `kil :PORT` reports that
+  lsof failed.
 - While picking, kil catches `SIGINT`, `SIGTERM`, and `SIGHUP`, restores the
   terminal, and ends with 128 plus the signal's number, rather than leave the
   terminal in raw mode.

@@ -50,7 +50,7 @@ The query uses fzf's search syntax. Terms separated by spaces must all match.
 | `!node` | do not contain `node` |
 | `!'nde` | do not fuzzy-match `nde` |
 | `node \| python` | match `node` or `python` |
-| `npm\ run` | contain `npm run`, with the space (`\` escapes it) |
+| `'npm\ run` | contain `npm run`, with the space (`\` escapes it; without `'` the term is fuzzy) |
 
 A term with an uppercase letter is case sensitive; other terms are not.
 
@@ -64,7 +64,7 @@ leading `'` makes a term fuzzy instead.
 | type | Filter the process list |
 | `Up` / `Down` | Move the cursor (also `Ctrl-P` / `Ctrl-N`) |
 | `Tab` / `Shift-Tab` | Select or deselect the row under the cursor and move down / up |
-| `Alt-A` | Select every row shown; when all are selected, deselect them |
+| `Alt-A` | Select every row that matches the query, including rows scrolled off screen; when all are selected, deselect them |
 | `Enter` | Signal the selected rows, or the row under the cursor if none are selected |
 | `Ctrl-R` | Read the process list again, keeping the query and the selections |
 | `Esc` / `Ctrl-C` | Quit without signalling |
@@ -78,7 +78,7 @@ or as `skipped:` or `failed:` with the reason on stderr.
 
 ### Processes on a port
 
-`kil :3000` runs `lsof -t -sTCP:LISTEN -iTCP:3000` and lists only the
+`kil :3000` runs `lsof -n -P -t -sTCP:LISTEN -iTCP:3000` and lists only the
 processes listening on that TCP port, IPv4 or IPv6. Clients connected to the
 port, such as a browser open on a dev server, are not listed, nor are UDP
 sockets. Without root, `lsof` does not see other users' processes, so their

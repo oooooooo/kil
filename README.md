@@ -8,10 +8,11 @@ Instead of the usual `ps | grep <name>` followed by `kill -9 <pid>`, just run:
 kil <query>
 ```
 
-The process list is filtered in real time as you type, with fzf's matching.
-Press **Enter** and the selected processes are killed. Selected processes stay
-on screen even when the query no longer matches them, so you can select under
-one query, change the query, and select more.
+The process list is filtered in real time as you type, with fzf's matching
+algorithm built in: fzf itself is not needed. Press **Enter** and the selected
+processes are killed. Selected processes stay on screen even when the query no
+longer matches them, so you can select under one query, change the query, and
+select more.
 
 ## Installation
 

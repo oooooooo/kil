@@ -1,14 +1,14 @@
 # kil
 
 An fzf-like process killer: find processes interactively and kill them.
+fzf itself is not needed.
 
 ```sh
 kil <query>
 kil :<port>
 ```
 
-Selected processes stay on screen when the query changes, so you can select
-across several queries. fzf itself is not needed.
+![Selected processes stay on screen while the query changes](docs/demo.gif)
 
 ## Installation
 

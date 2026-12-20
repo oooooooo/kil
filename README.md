@@ -2,17 +2,13 @@
 
 An fzf-like process killer: find processes interactively and kill them.
 
-Instead of the usual `ps | grep <name>` followed by `kill -9 <pid>`, just run:
-
 ```sh
 kil <query>
+kil :<port>
 ```
 
-The process list is filtered in real time as you type, with fzf's matching
-algorithm built in: fzf itself is not needed. Press **Enter** and the selected
-processes are killed. Selected processes stay on screen even when the query no
-longer matches them, so you can select under one query, change the query, and
-select more.
+Selected processes stay on screen when the query changes, so you can select
+across several queries. fzf itself is not needed.
 
 ## Installation
 
@@ -32,10 +28,14 @@ kil -e node            # exact match: only lines that contain "node"
 kil -s TERM node       # send SIGTERM instead of SIGKILL (also --signal=15)
 kil -s 0 node          # signal 0 sends nothing: a dry run
 kil :3000              # only the processes listening on TCP port 3000
+kil :3000 :5173 node   # processes on either port that match "node"
 kil -- -zsh            # use -- when the query starts with "-"
 kil --help             # show usage
 kil -v                 # show the version (also --version)
 ```
+
+`kil` hides only itself and the `ps` it runs: the shell you started it from
+stays in the list, so `kil zsh` can kill that shell.
 
 ### Query syntax
 
@@ -70,48 +70,22 @@ leading `'` makes a term fuzzy instead.
 | `Ctrl-R` | Read the process list again, keeping the query and the selections |
 | `Esc` / `Ctrl-C` | Quit without signalling |
 
-The query is edited with readline's keys: `Ctrl-A` / `Ctrl-E` (or `Home` /
-`End`), `Ctrl-B` / `Ctrl-F` (or `Left` / `Right`), `Ctrl-U`, `Ctrl-K`,
-`Ctrl-W`, `Backspace`, and `Delete` / `Ctrl-D`.
+The query is edited with readline's keys:
+
+| Key | Action |
+| --- | --- |
+| `Ctrl-A` / `Home` | Move to the start of the query |
+| `Ctrl-E` / `End` | Move to the end of the query |
+| `Ctrl-B` / `Left` | Move one character left |
+| `Ctrl-F` / `Right` | Move one character right |
+| `Backspace` | Delete the character before the cursor |
+| `Ctrl-D` / `Delete` | Delete the character under the cursor |
+| `Ctrl-U` | Delete to the start of the query |
+| `Ctrl-K` | Delete to the end of the query |
+| `Ctrl-W` | Delete the word before the cursor |
 
 Each process is reported as `sent SIGKILL:` (or the signal chosen) on stdout,
 or as `skipped:` or `failed:` with the reason on stderr.
-
-### Processes on a port
-
-`kil :3000` runs `lsof -n -P -t -sTCP:LISTEN -iTCP:3000` and lists only the
-processes listening on that TCP port, IPv4 or IPv6. Clients connected to the
-port, such as a browser open on a dev server, are not listed, nor are UDP
-sockets. Without root, `lsof` does not see other users' processes, so their
-ports look free: `kil` then says so and suggests `sudo`. Several ports list
-the processes on any of them, and other words are the query, as in
-`kil :3000 :5173 node`. `Ctrl-R` looks the ports up again.
-
-### Exit status
-
-| Status | Meaning |
-| --- | --- |
-| `0` | Every chosen process was signalled |
-| `1` | Nothing was chosen, some process was skipped or failed, or listing processes or opening the terminal failed |
-| `2` | Usage error |
-| `130` | Quit with `Esc` / `Ctrl-C` |
-| `128`+n | Ended by signal n while picking, as `143` for `SIGTERM`; the terminal is restored first |
-
-## Notes
-
-- The default signal is `SIGKILL` (`kill -9`), which ends processes without
-  giving them a chance to clean up. Use `kil -s TERM` for a graceful shutdown.
-- `kil` hides only itself and the `ps` it runs. The shell you started it from
-  stays in the list.
-- The PID and USER columns stay on screen. When a match is past the right
-  edge, the command line after them scrolls, with `..` marking the cut.
-- Control characters, bidirectional controls, and invalid UTF-8 in command
-  lines are shown as `?`, so that a process cannot send escape sequences to
-  your terminal.
-- Before each signal, `kil` runs `ps` for the PID again and skips the process
-  if its user or command line changed or it exited, as when its PID now
-  belongs to another process. A process that exits and has its PID reused by
-  an identical command line in between cannot be told apart.
 
 ## License
 

@@ -31,12 +31,16 @@ PROCS = [
     "redis-server *:6379",
 ]
 
+
+def typed(text):
+    return [(0.15, bytes([c])) for c in text]
+
+
 # (seconds to wait, keys to type next)
-STEPS = [(1.5, b"")]
-STEPS += [(0.15, bytes([c])) for c in b"node"]
-STEPS += [(1.0, b"\x1ba"), (1.2, b"\x15")]  # Alt-A, Ctrl-U
-STEPS += [(0.15, bytes([c])) for c in b"python"]
-STEPS += [(1.2, b"\t"), (1.5, b"\r"), (2.5, b"")]
+STEPS = [
+    *typed(b"node"), (1.0, b"\x1ba"), (1.2, b"\x15"),  # Alt-A, Ctrl-U
+    *typed(b"python"), (1.2, b"\t"), (1.5, b"\r"),
+]
 
 
 def record(kil, fifo):
@@ -68,11 +72,11 @@ def record(kil, fifo):
             events.append([round(time.time() - start, 3), "o",
                            data.decode("utf-8", "replace")])
 
+    read_for(1.5)
     for wait, keys in STEPS:
         read_for(wait)
-        if keys:
-            os.write(fd, keys)
-    read_for(0.5)
+        os.write(fd, keys)
+    read_for(3)
     os.waitpid(pid, 0)
     return events
 
